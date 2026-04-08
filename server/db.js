@@ -19,8 +19,20 @@ const starterCategories = [
 ];
 
 function ensureDatabasePath() {
+  if (process.env.DATABASE_PATH) {
+    const customDir = path.dirname(process.env.DATABASE_PATH);
+    fs.mkdirSync(customDir, { recursive: true });
+    return process.env.DATABASE_PATH;
+  }
+
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    const tempDir = process.env.TMPDIR || process.env.TEMP || "/tmp";
+    fs.mkdirSync(tempDir, { recursive: true });
+    return path.resolve(tempDir, "finance-tracker.db");
+  }
+
   fs.mkdirSync(dataDir, { recursive: true });
-  return process.env.DATABASE_PATH || path.resolve(dataDir, "finance-tracker.db");
+  return path.resolve(dataDir, "finance-tracker.db");
 }
 
 function nowIso() {
