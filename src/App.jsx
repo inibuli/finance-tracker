@@ -2,10 +2,12 @@ import { startTransition, useDeferredValue, useEffect, useMemo, useState } from 
 import {
   createCategory,
   createTransaction,
+  disconnectTelegram,
   deleteCategory,
   deleteTransaction,
   extractReceipt,
   fetchBootstrap,
+  regenerateTelegramLinkCode,
   updateCategory,
   updateTelegram,
   updateTransaction,
@@ -47,6 +49,9 @@ function App() {
     dailyDigest: false,
     monthlySummary: false,
     messages: [],
+    linkCode: "",
+    linkedChat: "",
+    botUsername: "",
   });
   const [isBootstrapping, setIsBootstrapping] = useState(true);
   const [isMutating, setIsMutating] = useState(false);
@@ -158,7 +163,15 @@ function App() {
       const nextTransactions = data.transactions ?? [];
       setTransactions(nextTransactions);
       setCategories(data.categories ?? []);
-      setTelegramState(data.telegram ?? { connected: false, dailyDigest: false, monthlySummary: false, messages: [] });
+      setTelegramState(data.telegram ?? {
+        connected: false,
+        dailyDigest: false,
+        monthlySummary: false,
+        messages: [],
+        linkCode: "",
+        linkedChat: "",
+        botUsername: "",
+      });
       if (nextTransactions.length) {
         const latestMonth = getMonthKey(nextTransactions[0].date);
         setHistoryMonth((current) => (nextTransactions.some((transaction) => getMonthKey(transaction.date) === current) ? current : latestMonth));
@@ -326,6 +339,16 @@ function App() {
 
   const syncTelegramState = withMutation(async (nextState) => {
     const { telegram } = await updateTelegram(nextState);
+    setTelegramState(telegram);
+  });
+
+  const handleTelegramDisconnect = withMutation(async () => {
+    const { telegram } = await disconnectTelegram();
+    setTelegramState(telegram);
+  });
+
+  const handleTelegramCodeRefresh = withMutation(async () => {
+    const { telegram } = await regenerateTelegramLinkCode();
     setTelegramState(telegram);
   });
 
@@ -536,28 +559,24 @@ function App() {
         {activeSection === "telegram" && (
           <TelegramSection
             dailyDigest={telegramState.dailyDigest}
+            linkCode={telegramState.linkCode}
+            linkedChat={telegramState.linkedChat}
             monthlySummary={telegramState.monthlySummary}
-            onToggleConnected={() =>
-              syncTelegramState({
-                connected: !telegramState.connected,
-                dailyDigest: telegramState.dailyDigest,
-                monthlySummary: telegramState.monthlySummary,
-              })
-            }
+            onDisconnect={handleTelegramDisconnect}
+            onRefreshCode={handleTelegramCodeRefresh}
             onToggleDailyDigest={() =>
               syncTelegramState({
-                connected: telegramState.connected,
                 dailyDigest: !telegramState.dailyDigest,
                 monthlySummary: telegramState.monthlySummary,
               })
             }
             onToggleMonthlySummary={() =>
               syncTelegramState({
-                connected: telegramState.connected,
                 dailyDigest: telegramState.dailyDigest,
                 monthlySummary: !telegramState.monthlySummary,
               })
             }
+            telegramBotUsername={telegramState.botUsername}
             telegramConnected={telegramState.connected}
             telegramMessages={telegramState.messages}
           />

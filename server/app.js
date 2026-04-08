@@ -5,6 +5,7 @@ import cors from "cors";
 import multer from "multer";
 import { z } from "zod";
 import { createRepository } from "./db.js";
+import { createTelegramService } from "./telegram.js";
 
 const upload = multer({ storage: multer.memoryStorage() });
 
@@ -23,9 +24,9 @@ const categorySchema = z.object({
 });
 
 const telegramSchema = z.object({
-  connected: z.boolean(),
-  dailyDigest: z.boolean(),
-  monthlySummary: z.boolean(),
+  connected: z.boolean().optional(),
+  dailyDigest: z.boolean().optional(),
+  monthlySummary: z.boolean().optional(),
 });
 
 function parseReceiptFilename(filename, categories) {
@@ -57,10 +58,10 @@ function parseReceiptFilename(filename, categories) {
   };
 }
 
-function withErrorBoundary(handler) {
-  return (req, res, next) => {
+function asyncHandler(handler) {
+  return async (req, res, next) => {
     try {
-      handler(req, res, next);
+      await handler(req, res, next);
     } catch (error) {
       next(error);
     }
@@ -69,81 +70,140 @@ function withErrorBoundary(handler) {
 
 export function createApp(options = {}) {
   const repository = options.repository ?? createRepository(options.databasePath);
+  const telegramService = options.telegramService ?? createTelegramService({
+    repository,
+    fetchImpl: options.fetchImpl,
+  });
   const app = express();
   const distDir = options.distDir ?? path.resolve(process.cwd(), "dist");
+  const serveStatic = options.serveStatic !== false;
+
+  void telegramService.ensureReady();
 
   app.use(cors());
   app.use(express.json());
+
+  app.use("/api", (req, res, next) => {
+    if (req.path === "/health" || req.path === "/telegram/webhook") {
+      return next();
+    }
+
+    const clientKey = String(req.header("x-client-key") || "").trim();
+    if (!clientKey) {
+      res.status(400).json({ message: "Client key wajib dikirim." });
+      return;
+    }
+
+    req.clientKey = clientKey;
+    next();
+  });
+
+  async function buildTelegramResponse(clientKey) {
+    const telegram = await repository.getTelegramState(clientKey);
+    return {
+      ...telegram,
+      ...telegramService.getRuntimeState(),
+    };
+  }
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, timestamp: new Date().toISOString() });
   });
 
-  app.get("/api/bootstrap", (_req, res) => {
-    res.json(repository.getBootstrap());
-  });
+  app.get("/api/bootstrap", asyncHandler(async (req, res) => {
+    const bootstrap = await repository.getBootstrap(req.clientKey);
+    res.json({
+      ...bootstrap,
+      telegram: {
+        ...bootstrap.telegram,
+        ...telegramService.getRuntimeState(),
+      },
+    });
+  }));
 
-  app.get("/api/categories", (_req, res) => {
-    res.json({ categories: repository.listCategories() });
-  });
+  app.get("/api/categories", asyncHandler(async (req, res) => {
+    res.json({ categories: await repository.listCategories(req.clientKey) });
+  }));
 
-  app.post("/api/categories", withErrorBoundary((req, res) => {
+  app.post("/api/categories", asyncHandler(async (req, res) => {
     const payload = categorySchema.parse(req.body);
-    const category = repository.createCategory(payload);
+    const category = await repository.createCategory(req.clientKey, payload);
     res.status(201).json({ category });
   }));
 
-  app.put("/api/categories/:id", withErrorBoundary((req, res) => {
+  app.put("/api/categories/:id", asyncHandler(async (req, res) => {
     const payload = categorySchema.parse(req.body);
-    const category = repository.updateCategory(req.params.id, payload);
+    const category = await repository.updateCategory(req.clientKey, req.params.id, payload);
     res.json({ category });
   }));
 
-  app.delete("/api/categories/:id", (req, res) => {
-    repository.deleteCategory(req.params.id);
+  app.delete("/api/categories/:id", asyncHandler(async (req, res) => {
+    await repository.deleteCategory(req.clientKey, req.params.id);
     res.status(204).send();
-  });
+  }));
 
-  app.get("/api/transactions", (_req, res) => {
-    res.json({ transactions: repository.listTransactions() });
-  });
+  app.get("/api/transactions", asyncHandler(async (req, res) => {
+    res.json({ transactions: await repository.listTransactions(req.clientKey) });
+  }));
 
-  app.post("/api/transactions", withErrorBoundary((req, res) => {
+  app.post("/api/transactions", asyncHandler(async (req, res) => {
     const payload = transactionSchema.parse(req.body);
-    const transaction = repository.createTransaction(payload);
+    const transaction = await repository.createTransaction(req.clientKey, payload);
     res.status(201).json({ transaction });
   }));
 
-  app.put("/api/transactions/:id", withErrorBoundary((req, res) => {
+  app.put("/api/transactions/:id", asyncHandler(async (req, res) => {
     const payload = transactionSchema.parse(req.body);
-    const transaction = repository.updateTransaction(req.params.id, payload);
+    const transaction = await repository.updateTransaction(req.clientKey, req.params.id, payload);
     res.json({ transaction });
   }));
 
-  app.delete("/api/transactions/:id", (req, res) => {
-    repository.deleteTransaction(req.params.id);
+  app.delete("/api/transactions/:id", asyncHandler(async (req, res) => {
+    await repository.deleteTransaction(req.clientKey, req.params.id);
     res.status(204).send();
-  });
-
-  app.get("/api/telegram", (_req, res) => {
-    res.json({ telegram: repository.getTelegramState() });
-  });
-
-  app.patch("/api/telegram", withErrorBoundary((req, res) => {
-    const payload = telegramSchema.parse(req.body);
-    const telegram = repository.updateTelegramState(payload);
-    res.json({ telegram });
   }));
 
-  app.post("/api/ocr/extract", upload.single("receipt"), withErrorBoundary((req, res) => {
+  app.get("/api/telegram", asyncHandler(async (req, res) => {
+    res.json({ telegram: await buildTelegramResponse(req.clientKey) });
+  }));
+
+  app.patch("/api/telegram", asyncHandler(async (req, res) => {
+    const payload = telegramSchema.parse(req.body);
+    await repository.updateTelegramState(req.clientKey, payload);
+    res.json({ telegram: await buildTelegramResponse(req.clientKey) });
+  }));
+
+  app.post("/api/telegram/link-code", asyncHandler(async (req, res) => {
+    await repository.regenerateLinkCode(req.clientKey);
+    res.json({ telegram: await buildTelegramResponse(req.clientKey) });
+  }));
+
+  app.delete("/api/telegram/connection", asyncHandler(async (req, res) => {
+    await repository.disconnectTelegram(req.clientKey);
+    res.json({ telegram: await buildTelegramResponse(req.clientKey) });
+  }));
+
+  app.post("/api/telegram/webhook", asyncHandler(async (req, res) => {
+    const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+    const receivedSecret = req.header("x-telegram-bot-api-secret-token");
+    if (expectedSecret && receivedSecret !== expectedSecret) {
+      res.status(401).json({ message: "Webhook Telegram tidak valid." });
+      return;
+    }
+
+    await telegramService.handleUpdate(req.body);
+    res.json({ ok: true });
+  }));
+
+  app.post("/api/ocr/extract", upload.single("receipt"), asyncHandler(async (req, res) => {
     if (!req.file) {
       res.status(400).json({ message: "Receipt image is required." });
       return;
     }
 
-    const categories = repository.listCategories();
+    const categories = await repository.listCategories(req.clientKey);
     const parsed = parseReceiptFilename(req.file.originalname, categories);
-    const draft = repository.createReceiptDraft({
+    const draft = await repository.createReceiptDraft(req.clientKey, {
       imageName: req.file.originalname,
       transactionDate: new Date().toISOString().slice(0, 10),
       ...parsed,
@@ -152,7 +212,7 @@ export function createApp(options = {}) {
     res.status(201).json({ draft });
   }));
 
-  if (fs.existsSync(distDir)) {
+  if (serveStatic && fs.existsSync(distDir)) {
     app.use(express.static(distDir));
 
     app.get(/^(?!\/api).*/, (_req, res) => {
@@ -172,7 +232,7 @@ export function createApp(options = {}) {
       return;
     }
 
-    if (error?.code === "SQLITE_CONSTRAINT_UNIQUE") {
+    if (error?.code === "SQLITE_CONSTRAINT_UNIQUE" || error?.code === "23505") {
       res.status(409).json({ message: "Data sudah ada." });
       return;
     }
@@ -181,5 +241,5 @@ export function createApp(options = {}) {
     res.status(500).json({ message: "Internal server error." });
   });
 
-  return { app, repository };
+  return { app, repository, telegramService };
 }
